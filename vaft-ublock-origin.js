@@ -14,6 +14,7 @@ twitch-videoad.js text/javascript
         scope.ClientID = 'kimne78kx3ncx6brgo4mv6wki5h1ko';
         scope.BackupPlayerTypes = [
             'autoplay',//360p (tried first so ads drop to low quality instead of freezing the stream)
+            'picture-by-picture',//360p (second low quality option)
             'embed',//Source
             'popout',//Source
             //'picture-by-picture-CACHED'//360p (-CACHED is an internal suffix and is removed)
@@ -24,6 +25,9 @@ twitch-videoad.js text/javascript
         scope.AlwaysReloadPlayerOnAd = false;// Always pause/play when entering/leaving ads
         scope.ReloadPlayerAfterAd = false;// After the ad finishes do a player reload instead of pause/play (disabled so the stream keeps playing)
         scope.PausePlayAfterAd = false;// If true the player is paused/resumed when the ad finishes (disabled so the stream never pauses)
+        scope.LowerQualityDuringAds = true;// While an ad is blocked, temporarily switch the player to a low quality (overrides your quality setting) and restore your setting when the ad is over
+        scope.AdQualityMaxHeight = 360;// The quality used during ads is the best one at or below this height (falls back to the lowest available)
+        scope.StripAdSegmentsWithoutCleanBackup = false;// If false, ad segments are NOT replaced with blank video when no ad-free backup stream is found (this is what caused the black loading spinner)
         scope.PlayerReloadMinimalRequestsTime = 1500;
         scope.PlayerReloadMinimalRequestsPlayerIndex = 0;//autoplay (360p)
         scope.HasTriggeredPlayerReload = false;
@@ -571,8 +575,10 @@ twitch-videoad.js text/javascript
                 backupPlayerType = FallbackPlayerType;
                 backupM3u8 = fallbackM3u8;
             }
+            let isBackupClean = false;
             if (backupM3u8) {
                 textStr = backupM3u8;
+                isBackupClean = !backupM3u8.includes(AdSignifier);
                 if (streamInfo.ActiveBackupPlayerType != backupPlayerType) {
                     streamInfo.ActiveBackupPlayerType = backupPlayerType;
                     console.log(`Blocking${(streamInfo.IsMidroll ? ' midroll ' : ' ')}ads (${backupPlayerType})`);
@@ -580,8 +586,11 @@ twitch-videoad.js text/javascript
             }
             // TODO: Improve hevc stripping. It should always strip when there is a codec mismatch (both ways)
             const stripHevc = isHevc && streamInfo.ModifiedM3U8;
-            if (IsAdStrippingEnabled || stripHevc) {
+            if ((IsAdStrippingEnabled && (isBackupClean || StripAdSegmentsWithoutCleanBackup)) || stripHevc) {
                 textStr = stripAdSegments(textStr, stripHevc, streamInfo);
+            } else if (!isBackupClean) {
+                // Replacing ad segments with blank video freezes the player on a loading spinner, so let the stream keep playing instead
+                streamInfo.IsStrippingAdSegments = false;
             }
         } else if (streamInfo.IsShowingAd) {
             console.log('Finished blocking ads');
@@ -770,7 +779,135 @@ twitch-videoad.js text/javascript
         playerBufferState.isLive = isLive;
         setTimeout(monitorPlayerBuffering, PlayerBufferingDelay);
     }
+    const adQualityState = {
+        isActive: false,
+        savedSetting: null,// The raw 'video-quality' localStorage value (the user's chosen quality)
+        savedGroup: null
+    };
+    function getPlayerQualities(player) {
+        try {
+            const qualities = player.getQualities ? player.getQualities() : (player.core?.getQualities ? player.core.getQualities() : []);
+            return Array.isArray(qualities) ? qualities : [];
+        } catch {
+            return [];
+        }
+    }
+    function pickAdQuality(qualities) {
+        const candidates = qualities.filter((q) => q && q.group && q.group !== 'auto' && !String(q.group).includes('audio') && Number(q.height) > 0);
+        if (candidates.length === 0) {
+            return null;
+        }
+        const getFps = (q) => Number(q.framerate ?? q.frameRate ?? 30);
+        const atOrBelow = candidates.filter((q) => Number(q.height) <= AdQualityMaxHeight);
+        if (atOrBelow.length > 0) {
+            // Best quality at or below the max height (prefer the lower frame rate to keep it light)
+            atOrBelow.sort((a, b) => (Number(b.height) - Number(a.height)) || (getFps(a) - getFps(b)));
+            return atOrBelow[0];
+        }
+        candidates.sort((a, b) => (Number(a.height) - Number(b.height)) || (getFps(a) - getFps(b)));
+        return candidates[0];
+    }
+    function setPlayerQuality(player, group, qualities) {
+        try {
+            if (group === 'auto') {
+                if (typeof player.setAutoQualityMode === 'function') {
+                    player.setAutoQualityMode(true);
+                    return true;
+                }
+                if (typeof player.setQuality === 'function') {
+                    player.setQuality({ group: 'auto' });
+                    return true;
+                }
+                return false;
+            }
+            const quality = qualities.find((q) => q && q.group === group);
+            if (!quality) {
+                return false;
+            }
+            if (typeof player.setQuality === 'function') {
+                player.setQuality(quality);
+                return true;
+            }
+            if (typeof player.core?.setQuality === 'function') {
+                player.core.setQuality(quality);
+                return true;
+            }
+        } catch (err) {
+            console.log('setPlayerQuality failed ' + err);
+        }
+        return false;
+    }
+    function applyAdQuality() {
+        if (!LowerQualityDuringAds || adQualityState.isActive) {
+            return;
+        }
+        try {
+            const playerAndState = getPlayerAndState();
+            const player = playerAndState?.player;
+            if (!player) {
+                return;
+            }
+            const qualities = getPlayerQualities(player);
+            const adQuality = pickAdQuality(qualities);
+            if (!adQuality) {
+                return;
+            }
+            let savedSetting = null;
+            let savedGroup = null;
+            try {
+                savedSetting = localStorage.getItem('video-quality');
+                savedGroup = savedSetting ? JSON.parse(savedSetting)?.default : null;
+            } catch {}
+            if (!savedGroup) {
+                savedGroup = player.core?.state?.quality?.group ?? null;
+            }
+            if (savedGroup === adQuality.group) {
+                return;// Already on the ad quality
+            }
+            adQualityState.savedSetting = savedSetting;
+            adQualityState.savedGroup = savedGroup;
+            if (setPlayerQuality(player, adQuality.group, qualities)) {
+                adQualityState.isActive = true;
+                console.log('Ad detected. Quality changed from ' + savedGroup + ' to ' + adQuality.group);
+            } else {
+                console.log('Could not change quality for ads');
+            }
+        } catch (err) {
+            console.log('applyAdQuality failed ' + err);
+        }
+    }
+    function restoreAdQuality() {
+        if (!adQualityState.isActive) {
+            return;
+        }
+        adQualityState.isActive = false;
+        try {
+            const playerAndState = getPlayerAndState();
+            const player = playerAndState?.player;
+            const savedGroup = adQualityState.savedGroup;
+            if (player && savedGroup) {
+                const restored = setPlayerQuality(player, savedGroup, getPlayerQualities(player));
+                console.log('Ads finished. ' + (restored ? 'Restored' : 'Could not restore') + ' quality ' + savedGroup);
+            }
+            // The player saves the quality it is told to use, so put the user's original setting back
+            if (adQualityState.savedSetting) {
+                const savedSetting = adQualityState.savedSetting;
+                setTimeout(() => {
+                    try {
+                        localStorage.setItem('video-quality', savedSetting);
+                    } catch {}
+                }, 500);
+            }
+        } catch (err) {
+            console.log('restoreAdQuality failed ' + err);
+        }
+    }
     function updateAdblockBanner(data) {
+        if (data.hasAds) {
+            applyAdQuality();
+        } else {
+            restoreAdQuality();
+        }
         const playerRootDiv = document.querySelector('.video-player');
         if (playerRootDiv != null) {
             let adBlockDiv = null;
