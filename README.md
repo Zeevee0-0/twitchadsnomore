@@ -10,5 +10,3 @@ Use at your own risk.
 - To ensure uBlock Origin loads the script I recommend that you disable/enable the uBlock Origin extension (or restart your browser).
 
 To stop using a script remove the filter and make the url `unset`.
-
-*For the sake of security it's recommended to use a permalink when using uBlock Origin (permalinks do not auto update).
